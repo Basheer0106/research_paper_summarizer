@@ -123,7 +123,7 @@ function Home() {
       setTab(t);
       setOutput("");
       if (t === "qa" || t === "compare") return;
-      if (t !== "compare" && !activePaper) return;
+      if (t !== "summary" && !activePaper) return;
 
       const paperText = activePaper ? clip(activePaper.text) : "";
       const title = activePaper?.name ?? "paper";
