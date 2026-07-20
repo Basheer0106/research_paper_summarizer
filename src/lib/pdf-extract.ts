@@ -1,6 +1,4 @@
 import * as pdfjsLib from "pdfjs-dist";
-// Vite worker import
-// @ts-expect-error - vite worker url import
 import PdfWorker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = PdfWorker;
