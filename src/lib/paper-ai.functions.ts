@@ -1,5 +1,6 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
+import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 
 const MODEL = "gemini-2.5-flash";
 
@@ -9,19 +10,20 @@ const InputSchema = z.object({
   json: z.boolean().optional(),
 });
 
-async function callGemini(system: string, user: string, json = false): Promise<string> {
-  const key = process.env.GEMINI_API_KEY;
-  if (!key) throw new Error("Missing GEMINI_API_KEY");
+export const PAPER_AI_ERROR_CODES = {
+  MISSING_KEY: "MISSING_KEY",
+  RATE_LIMIT: "RATE_LIMIT",
+  INVALID_KEY: "INVALID_KEY",
+} as const;
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${key}`;
+async function callGemini(apiKey: string, system: string, user: string, json = false): Promise<string> {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${apiKey}`;
 
   const body: Record<string, unknown> = {
     systemInstruction: { parts: [{ text: system }] },
     contents: [{ role: "user", parts: [{ text: user }] }],
   };
-  if (json) {
-    body.generationConfig = { responseMimeType: "application/json" };
-  }
+  if (json) body.generationConfig = { responseMimeType: "application/json" };
 
   const res = await fetch(url, {
     method: "POST",
@@ -31,8 +33,13 @@ async function callGemini(system: string, user: string, json = false): Promise<s
 
   if (!res.ok) {
     const errText = await res.text();
-    if (res.status === 429) throw new Error("Gemini rate limit reached. Please try again shortly.");
-    throw new Error(`Gemini request failed [${res.status}]: ${errText}`);
+    if (res.status === 429 || /quota|rate/i.test(errText)) {
+      throw new Error(`${PAPER_AI_ERROR_CODES.RATE_LIMIT}: Your Gemini API key has hit its rate limit or quota.`);
+    }
+    if (res.status === 400 || res.status === 401 || res.status === 403) {
+      throw new Error(`${PAPER_AI_ERROR_CODES.INVALID_KEY}: Your Gemini API key was rejected by Google.`);
+    }
+    throw new Error(`Gemini request failed [${res.status}]: ${errText.slice(0, 300)}`);
   }
 
   const data = (await res.json()) as {
@@ -42,10 +49,28 @@ async function callGemini(system: string, user: string, json = false): Promise<s
   return parts.map((p) => p.text ?? "").join("");
 }
 
+async function getUserKey(supabase: any, userId: string): Promise<string> {
+  const { data, error } = await supabase
+    .from("profiles")
+    .select("gemini_api_key")
+    .eq("id", userId)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  const key = data?.gemini_api_key?.trim();
+  if (!key) {
+    throw new Error(
+      `${PAPER_AI_ERROR_CODES.MISSING_KEY}: Add your Gemini API key in your profile to run analyses.`,
+    );
+  }
+  return key;
+}
+
 export const runAnalysis = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
   .inputValidator((d: unknown) => InputSchema.parse(d))
-  .handler(async ({ data }) => {
-    const content = await callGemini(data.system, data.user, data.json);
+  .handler(async ({ data, context }) => {
+    const key = await getUserKey(context.supabase, context.userId);
+    const content = await callGemini(key, data.system, data.user, data.json);
     return { content };
   });
 

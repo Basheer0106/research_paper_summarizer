@@ -1,11 +1,12 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, Link } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
 import ReactMarkdown from "react-markdown";
 import { runAnalysis, fetchArxiv } from "@/lib/paper-ai.functions";
 import { extractPdfText, clip } from "@/lib/pdf-extract";
+import { supabase } from "@/integrations/supabase/client";
 
-export const Route = createFileRoute("/")({
+export const Route = createFileRoute("/_authenticated/")({
   component: Home,
 });
 
@@ -361,11 +362,7 @@ function Home() {
             </div>
           )}
 
-          {error && (
-            <div className="mt-4 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive">
-              {error}
-            </div>
-          )}
+          {error && <ErrorBanner message={error} />}
           {loading && (
             <div className="mt-4 flex items-center gap-3 text-sm text-muted-foreground">
               <div className="h-3 w-3 animate-spin rounded-full border-2 border-primary border-t-transparent" />
@@ -545,14 +542,21 @@ function TopBar({ count }: { count: number }) {
           <span className="hidden md:inline-flex items-center gap-2 rounded-lg border border-primary/40 bg-primary/10 px-3 py-1.5 text-xs font-medium text-primary">
             <Grid /> Dashboard · {count}
           </span>
-          <a
-            href="https://arxiv.org"
-            target="_blank"
-            rel="noreferrer"
+          <Link
+            to="/profile"
             className="rounded-full border border-border bg-[color:var(--surface-2)] px-3 py-1.5 text-xs text-muted-foreground hover:text-foreground"
           >
-            arXiv
-          </a>
+            Profile
+          </Link>
+          <button
+            onClick={async () => {
+              await supabase.auth.signOut();
+              window.location.href = "/auth";
+            }}
+            className="rounded-full border border-border bg-[color:var(--surface-2)] px-3 py-1.5 text-xs text-muted-foreground hover:text-foreground"
+          >
+            Sign out
+          </button>
         </div>
       </div>
     </header>
@@ -694,5 +698,37 @@ function Grid() {
       <rect x="3" y="14" width="7" height="7" />
       <rect x="14" y="14" width="7" height="7" />
     </svg>
+  );
+}
+
+function ErrorBanner({ message }: { message: string }) {
+  const isKeyIssue = /MISSING_KEY|INVALID_KEY|RATE_LIMIT/.test(message);
+  const isRate = /RATE_LIMIT/.test(message);
+  const isMissing = /MISSING_KEY/.test(message);
+  const clean = message.replace(/^(MISSING_KEY|INVALID_KEY|RATE_LIMIT):\s*/, "");
+  return (
+    <div className="mt-4 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <div className="font-medium">
+            {isMissing
+              ? "No Gemini API key on file"
+              : isRate
+              ? "Gemini rate limit reached"
+              : "Something went wrong"}
+          </div>
+          <div className="mt-1 opacity-90">{clean}</div>
+        </div>
+        {isKeyIssue && (
+          <Link
+            to="/profile"
+            search={{ focus: "key" } as never}
+            className="shrink-0 rounded-lg border border-destructive/60 bg-destructive/20 px-3 py-1.5 text-xs font-medium text-destructive hover:bg-destructive/30 transition"
+          >
+            {isMissing ? "Add key" : "Manage key"}
+          </Link>
+        )}
+      </div>
+    </div>
   );
 }
