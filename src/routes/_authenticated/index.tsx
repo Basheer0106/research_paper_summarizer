@@ -5,7 +5,7 @@ import ReactMarkdown from "react-markdown";
 import { runAnalysis, fetchArxiv } from "@/lib/paper-ai.functions";
 import { extractPdfText, clip } from "@/lib/pdf-extract";
 
-export const Route = createFileRoute("/")({
+export const Route = createFileRoute("/_authenticated/")({
   component: Home,
 });
 
