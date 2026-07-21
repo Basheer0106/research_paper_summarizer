@@ -700,3 +700,35 @@ function Grid() {
     </svg>
   );
 }
+
+function ErrorBanner({ message }: { message: string }) {
+  const isKeyIssue = /MISSING_KEY|INVALID_KEY|RATE_LIMIT/.test(message);
+  const isRate = /RATE_LIMIT/.test(message);
+  const isMissing = /MISSING_KEY/.test(message);
+  const clean = message.replace(/^(MISSING_KEY|INVALID_KEY|RATE_LIMIT):\s*/, "");
+  return (
+    <div className="mt-4 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <div className="font-medium">
+            {isMissing
+              ? "No Gemini API key on file"
+              : isRate
+              ? "Gemini rate limit reached"
+              : "Something went wrong"}
+          </div>
+          <div className="mt-1 opacity-90">{clean}</div>
+        </div>
+        {isKeyIssue && (
+          <Link
+            to="/profile"
+            search={{ focus: "key" } as never}
+            className="shrink-0 rounded-lg border border-destructive/60 bg-destructive/20 px-3 py-1.5 text-xs font-medium text-destructive hover:bg-destructive/30 transition"
+          >
+            {isMissing ? "Add key" : "Manage key"}
+          </Link>
+        )}
+      </div>
+    </div>
+  );
+}
