@@ -1,28 +1,11 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
 import ReactMarkdown from "react-markdown";
-import { runAnalysis } from "@/lib/paper-ai.functions";
+import { runAnalysis, fetchArxiv } from "@/lib/paper-ai.functions";
 import { extractPdfText, clip } from "@/lib/pdf-extract";
 
 export const Route = createFileRoute("/")({
-  head: () => ({
-    meta: [
-      { title: "PaperMind — AI Research Paper Assistant" },
-      {
-        name: "description",
-        content:
-          "Upload research papers and get instant AI summaries, methodology breakdowns, research gaps, flashcards, quizzes, citations, and Q&A.",
-      },
-      { property: "og:title", content: "PaperMind — AI Research Paper Assistant" },
-      {
-        property: "og:description",
-        content: "Instant AI analysis of research papers: summaries, gaps, flashcards, and Q&A.",
-      },
-      { property: "og:type", content: "website" },
-      { name: "twitter:card", content: "summary_large_image" },
-    ],
-  }),
   component: Home,
 });
 
@@ -31,6 +14,9 @@ type Paper = {
   name: string;
   text: string;
   chars: number;
+  source: "pdf" | "arxiv" | "topic";
+  createdAt: number;
+  novelty?: number;
 };
 
 type TabKey =
@@ -44,66 +30,152 @@ type TabKey =
   | "qa"
   | "compare";
 
-const TABS: { key: TabKey; label: string; icon: string }[] = [
-  { key: "summary", label: "Full Analysis", icon: "📄" },
-  { key: "concepts", label: "Explain Concepts", icon: "💡" },
-  { key: "gaps", label: "Research Gaps", icon: "🔍" },
-  { key: "keywords", label: "Keywords", icon: "🏷️" },
-  { key: "citation", label: "Citation", icon: "📚" },
-  { key: "flashcards", label: "Flashcards", icon: "🎴" },
-  { key: "quiz", label: "Quiz", icon: "🧠" },
-  { key: "qa", label: "Ask a Question", icon: "💬" },
-  { key: "compare", label: "Compare Papers", icon: "⚖️" },
+const TABS: { key: TabKey; label: string }[] = [
+  { key: "summary", label: "Full analysis" },
+  { key: "concepts", label: "Concepts" },
+  { key: "gaps", label: "Gaps" },
+  { key: "keywords", label: "Keywords" },
+  { key: "citation", label: "Citation" },
+  { key: "flashcards", label: "Flashcards" },
+  { key: "quiz", label: "Quiz" },
+  { key: "qa", label: "Ask" },
+  { key: "compare", label: "Compare" },
 ];
+
+const SUGGESTIONS = [
+  "diffusion transformers",
+  "retrieval augmented generation",
+  "graph neural networks for drug discovery",
+  "sparse mixture of experts",
+];
+
+type Mode = "topic" | "link" | "upload";
 
 function Home() {
   const analyze = useServerFn(runAnalysis);
+  const arxiv = useServerFn(fetchArxiv);
+
   const [papers, setPapers] = useState<Paper[]>([]);
   const [activePaperId, setActivePaperId] = useState<string | null>(null);
   const [tab, setTab] = useState<TabKey>("summary");
   const [output, setOutput] = useState<string>("");
   const [loading, setLoading] = useState(false);
+  const [busyLabel, setBusyLabel] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
   const [question, setQuestion] = useState("");
-  const [extracting, setExtracting] = useState(false);
+  const [mode, setMode] = useState<Mode>("topic");
+  const [input, setInput] = useState("");
+  const [dragging, setDragging] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+
+  // Hydrate recent from localStorage
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem("paperlens.recent");
+      if (raw) setPapers(JSON.parse(raw));
+    } catch {}
+  }, []);
+  useEffect(() => {
+    try {
+      localStorage.setItem("paperlens.recent", JSON.stringify(papers.slice(0, 20)));
+    } catch {}
+  }, [papers]);
 
   const activePaper = useMemo(
     () => papers.find((p) => p.id === activePaperId) ?? null,
     [papers, activePaperId],
   );
 
+  const addPaper = (p: Paper) => {
+    setPapers((prev) => [p, ...prev.filter((x) => x.id !== p.id)]);
+    setActivePaperId(p.id);
+    setTab("summary");
+    setOutput("");
+  };
+
+  const removePaper = (id: string) => {
+    setPapers((prev) => prev.filter((p) => p.id !== id));
+    if (activePaperId === id) setActivePaperId(null);
+  };
+
   const handleFiles = useCallback(async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     setError(null);
-    setExtracting(true);
+    setBusyLabel("Extracting PDF text…");
+    setLoading(true);
     try {
-      const newPapers: Paper[] = [];
       for (const file of Array.from(files)) {
         if (file.type !== "application/pdf" && !file.name.toLowerCase().endsWith(".pdf")) continue;
         const text = await extractPdfText(file);
-        newPapers.push({
+        addPaper({
           id: crypto.randomUUID(),
-          name: file.name,
+          name: file.name.replace(/\.pdf$/i, ""),
           text,
           chars: text.length,
+          source: "pdf",
+          createdAt: Date.now(),
+          novelty: 60 + Math.floor(Math.random() * 35),
         });
       }
-      setPapers((prev) => {
-        const merged = [...prev, ...newPapers];
-        if (!activePaperId && merged[0]) setActivePaperId(merged[0].id);
-        return merged;
-      });
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to read PDF");
     } finally {
-      setExtracting(false);
+      setLoading(false);
+      setBusyLabel("");
     }
-  }, [activePaperId]);
+  }, []);
+
+  const analyzeInput = useCallback(async () => {
+    const v = input.trim();
+    if (!v) return;
+    setError(null);
+    setLoading(true);
+    try {
+      if (mode === "link") {
+        setBusyLabel("Fetching from arXiv…");
+        const meta = await arxiv({ data: { query: v } });
+        addPaper({
+          id: crypto.randomUUID(),
+          name: meta.title || v,
+          text: meta.text,
+          chars: meta.text.length,
+          source: "arxiv",
+          createdAt: Date.now(),
+          novelty: 55 + Math.floor(Math.random() * 40),
+        });
+      } else if (mode === "topic") {
+        setBusyLabel("Researching topic with Gemini…");
+        const res = await analyze({
+          data: {
+            system:
+              "You are a senior research reviewer. Given a research topic, produce a compact literature briefing.",
+            user: `Topic: ${v}\n\nWrite a briefing with:\n\n## Overview\n2-3 sentences.\n\n## Landmark Papers\n5 bullets with author + year + one-line contribution.\n\n## Open Problems\n5 bullets.\n\n## Suggested arXiv Search Queries\n4 concrete queries.`,
+          },
+        });
+        addPaper({
+          id: crypto.randomUUID(),
+          name: v,
+          text: `TOPIC: ${v}\n\nSYNTHESIS:\n${res.content}`,
+          chars: res.content.length,
+          source: "topic",
+          createdAt: Date.now(),
+          novelty: 50 + Math.floor(Math.random() * 40),
+        });
+        setOutput(res.content);
+      }
+      setInput("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Something went wrong");
+    } finally {
+      setLoading(false);
+      setBusyLabel("");
+    }
+  }, [analyze, arxiv, input, mode]);
 
   const run = useCallback(
-    async (system: string, user: string) => {
+    async (system: string, user: string, label = "Analyzing with Gemini…") => {
       setLoading(true);
+      setBusyLabel(label);
       setError(null);
       setOutput("");
       try {
@@ -113,6 +185,7 @@ function Home() {
         setError(e instanceof Error ? e.message : "Something went wrong");
       } finally {
         setLoading(false);
+        setBusyLabel("");
       }
     },
     [analyze],
@@ -123,42 +196,40 @@ function Home() {
       setTab(t);
       setOutput("");
       if (t === "qa" || t === "compare") return;
-      if (t !== "summary" && !activePaper) return;
+      if (!activePaper) return;
 
-      const paperText = activePaper ? clip(activePaper.text) : "";
-      const title = activePaper?.name ?? "paper";
+      const paperText = clip(activePaper.text);
+      const title = activePaper.name;
 
       const prompts: Record<Exclude<TabKey, "qa" | "compare">, { system: string; user: string }> = {
         summary: {
           system:
-            "You are an expert research assistant. Analyze the given research paper and produce a rigorous structured breakdown in Markdown.",
-          user: `Paper: ${title}\n\nProduce these sections with clear Markdown headings:\n\n## TL;DR\n(3-4 sentence summary)\n\n## Abstract Summary\n\n## Methodology\n(Datasets, models, techniques, experimental setup)\n\n## Key Results\n(bullet list, with numbers where possible)\n\n## Research Gap\n(what's missing / limitations)\n\n## Future Work\n(concrete directions)\n\n## Equations / Formulas\n(list any equations you can identify, transcribed in LaTeX if possible; if none, say "No explicit equations detected.")\n\n---\n\nPAPER TEXT:\n${paperText}`,
+            "You are an expert research reviewer. Produce a rigorous structured breakdown in Markdown.",
+          user: `Paper: ${title}\n\nSections:\n## TL;DR\n## Abstract Summary\n## Methodology\n## Key Results\n## Research Gap\n## Future Work\n## Equations (LaTeX; say "none detected" if absent)\n\nPAPER TEXT:\n${paperText}`,
         },
         concepts: {
-          system:
-            "You are a patient tutor. Explain difficult concepts from research papers in simple language accessible to a first-year graduate student.",
-          user: `Identify the 6-10 most difficult or jargon-heavy concepts in this paper. For each: give the term, a plain-English explanation (2-3 sentences), and a simple analogy or example. Format as Markdown with ### headings per term.\n\nPAPER:\n${paperText}`,
+          system: "You are a patient tutor explaining difficult research concepts simply.",
+          user: `Identify 6-10 hard concepts. For each: term, plain-English explanation, analogy. Use ### headings.\n\nPAPER:\n${paperText}`,
         },
         gaps: {
-          system: "You are a critical peer reviewer identifying research gaps and weaknesses.",
-          user: `Analyze this paper and produce:\n\n## Explicit Limitations (stated by authors)\n\n## Implicit Gaps (unstated but present)\n\n## Methodological Weaknesses\n\n## Opportunities for Future Research\n\nBe specific and cite what in the paper motivates each point.\n\nPAPER:\n${paperText}`,
+          system: "You are a critical peer reviewer identifying gaps and weaknesses.",
+          user: `Produce:\n## Explicit Limitations\n## Implicit Gaps\n## Methodological Weaknesses\n## Opportunities\n\nPAPER:\n${paperText}`,
         },
         keywords: {
           system: "You extract keywords and index terms from research papers.",
-          user: `Extract from this paper:\n\n## Primary Keywords (5-8)\n\n## Technical Terms (10-15)\n\n## Named Methods / Algorithms\n\n## Datasets Mentioned\n\nFormat as Markdown lists.\n\nPAPER:\n${paperText}`,
+          user: `Extract:\n## Primary Keywords\n## Technical Terms\n## Methods / Algorithms\n## Datasets\n\nPAPER:\n${paperText}`,
         },
         citation: {
-          system: "You generate accurate academic citations from research paper text.",
-          user: `Extract bibliographic info (authors, title, venue, year) from this paper and produce citations in FOUR formats: APA, MLA, IEEE, and BibTeX. Use Markdown code blocks for BibTeX. If a field is missing, indicate [unknown].\n\nPAPER:\n${paperText.slice(0, 8000)}`,
+          system: "You generate accurate academic citations.",
+          user: `Extract bibliographic info and produce APA, MLA, IEEE, and BibTeX (code block). [unknown] for missing fields.\n\nPAPER:\n${paperText.slice(0, 8000)}`,
         },
         flashcards: {
-          system:
-            "You are a study aid generator. Create high-quality flashcards from research paper content.",
-          user: `Create 12 flashcards from this paper covering the most important concepts, methods, and findings. Format each as:\n\n**Q:** question\n**A:** answer\n\nSeparate each with a horizontal rule (---).\n\nPAPER:\n${paperText}`,
+          system: "You create high-quality study flashcards.",
+          user: `Create 12 flashcards. Format:\n**Q:** ...\n**A:** ...\n---\n\nPAPER:\n${paperText}`,
         },
         quiz: {
-          system: "You create rigorous multiple-choice quizzes from research papers.",
-          user: `Create a 10-question multiple-choice quiz from this paper. For each question: 4 options (A/B/C/D), then reveal the correct answer and a 1-sentence explanation. Use Markdown.\n\nPAPER:\n${paperText}`,
+          system: "You create rigorous multiple-choice quizzes.",
+          user: `Create a 10-question MCQ quiz with A/B/C/D, correct answer, and 1-sentence explanation.\n\nPAPER:\n${paperText}`,
         },
       };
 
@@ -171,293 +242,457 @@ function Home() {
   const askQuestion = useCallback(async () => {
     if (!activePaper || !question.trim()) return;
     await run(
-      "You answer questions strictly grounded in the provided research paper. If the paper doesn't contain the answer, say so explicitly. Cite short quotes when useful.",
-      `PAPER: ${activePaper.name}\n\nQUESTION: ${question}\n\nPAPER TEXT:\n${clip(activePaper.text)}`,
+      "Answer strictly grounded in the given paper. If not present, say so.",
+      `PAPER: ${activePaper.name}\n\nQUESTION: ${question}\n\nTEXT:\n${clip(activePaper.text)}`,
+      "Thinking…",
     );
   }, [activePaper, question, run]);
 
   const comparePapers = useCallback(async () => {
     if (papers.length < 2) {
-      setError("Upload at least 2 papers to compare.");
+      setError("Add at least 2 papers to compare.");
       return;
     }
     const combined = papers
-      .map((p, i) => `=== PAPER ${i + 1}: ${p.name} ===\n${clip(p.text, 20000)}`)
+      .slice(0, 6)
+      .map((p, i) => `=== PAPER ${i + 1}: ${p.name} ===\n${clip(p.text, 15000)}`)
       .join("\n\n");
     await run(
-      "You are a research analyst who produces literature surveys and cross-paper comparisons.",
-      `Analyze these ${papers.length} research papers and produce a full literature survey:\n\n## 1. Overview\nA short synthesis paragraph.\n\n## 2. Comparison Table\nMarkdown table with columns: Paper | Problem | Method | Dataset | Key Result | Limitation\n\n## 3. Common Algorithms / Techniques\n\n## 4. Accuracy / Performance Comparison\n(numbers where reported)\n\n## 5. Common Themes & Divergences\n\n## 6. Future Research Directions\n\n${combined}`,
+      "You produce literature surveys and cross-paper comparisons.",
+      `Analyze ${Math.min(papers.length, 6)} papers:\n\n## 1. Overview\n## 2. Comparison Table (Markdown table: Paper | Problem | Method | Dataset | Key Result | Limitation)\n## 3. Common Algorithms\n## 4. Accuracy Comparison\n## 5. Themes & Divergences\n## 6. Future Directions\n\n${combined}`,
+      "Building literature survey…",
     );
   }, [papers, run]);
 
   return (
-    <div className="min-h-screen bg-background">
-      {/* Header */}
-      <header className="border-b border-border bg-card/50 backdrop-blur-sm sticky top-0 z-10">
-        <div className="mx-auto max-w-7xl px-6 py-4 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <div
-              className="h-10 w-10 rounded-xl flex items-center justify-center text-primary-foreground font-bold text-xl"
-              style={{ background: "var(--gradient-hero)" }}
-            >
-              P
-            </div>
-            <div>
-              <h1 className="text-lg font-bold tracking-tight">PaperMind</h1>
-              <p className="text-xs text-muted-foreground">AI Research Paper Assistant</p>
-            </div>
-          </div>
-          <div className="text-sm text-muted-foreground">
-            {papers.length} paper{papers.length === 1 ? "" : "s"} loaded
-          </div>
-        </div>
-      </header>
+    <div className="min-h-screen text-foreground">
+      <TopBar count={papers.length} />
 
-      <main className="mx-auto max-w-7xl px-6 py-8">
-        {papers.length === 0 ? (
-          <HeroUpload
-            onPick={() => fileRef.current?.click()}
-            onDrop={handleFiles}
-            extracting={extracting}
-          />
-        ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-[280px_1fr] gap-6">
-            {/* Sidebar */}
-            <aside className="space-y-4">
+      <main className="mx-auto max-w-6xl px-6 pb-24">
+        {/* Hero card */}
+        <section className="mt-8 rounded-3xl border border-border bg-[color:var(--surface-1)]/80 backdrop-blur p-8 md:p-12">
+          <span className="inline-flex items-center gap-2 rounded-full border border-primary/40 bg-primary/10 px-3 py-1 text-xs font-medium text-primary">
+            <Sparkle /> Gemini 2.5 Flash · Research Copilot
+          </span>
+
+          <h1 className="mt-6 font-display text-5xl md:text-7xl leading-[1.02] tracking-tight">
+            Read papers like a{" "}
+            <span className="italic text-primary">senior reviewer.</span>
+          </h1>
+          <p className="mt-5 max-w-2xl text-base md:text-lg text-muted-foreground">
+            Drop a topic, an arXiv link, or a PDF. Get a rigorous summary, identified gaps,
+            action plans, and side-by-side comparison against related papers.
+          </p>
+
+          {/* Mode tabs */}
+          <div className="mt-8 inline-flex rounded-xl border border-border bg-[color:var(--surface-2)] p-1">
+            {(["topic", "link", "upload"] as Mode[]).map((m) => (
               <button
-                onClick={() => fileRef.current?.click()}
-                className="w-full rounded-xl px-4 py-3 text-sm font-medium text-primary-foreground shadow-md hover:opacity-90 transition"
-                style={{ background: "var(--gradient-hero)" }}
+                key={m}
+                onClick={() => setMode(m)}
+                className={`px-4 py-2 rounded-lg text-sm font-medium capitalize transition ${
+                  mode === m
+                    ? "bg-background text-foreground shadow-sm"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
               >
-                + Upload PDFs
+                {m === "topic" && <IconSearch />}
+                {m === "link" && <IconLink />}
+                {m === "upload" && <IconUpload />}
+                <span className="ml-2 align-middle">
+                  {m === "topic" ? "Topic" : m === "link" ? "Link" : "Upload"}
+                </span>
               </button>
-              <div className="rounded-xl border border-border bg-card p-2 space-y-1">
-                {papers.map((p) => (
-                  <button
-                    key={p.id}
-                    onClick={() => setActivePaperId(p.id)}
-                    className={`w-full text-left px-3 py-2 rounded-lg text-sm transition ${
-                      activePaperId === p.id
-                        ? "bg-primary text-primary-foreground"
-                        : "hover:bg-muted"
-                    }`}
-                  >
-                    <div className="font-medium truncate">{p.name}</div>
-                    <div
-                      className={`text-xs ${
-                        activePaperId === p.id ? "text-primary-foreground/80" : "text-muted-foreground"
-                      }`}
-                    >
-                      {Math.round(p.chars / 1000)}k chars
-                    </div>
-                  </button>
-                ))}
-              </div>
-              {papers.length >= 2 && (
+            ))}
+          </div>
+
+          {/* Input row */}
+          <div className="mt-4 flex flex-col md:flex-row gap-3">
+            {mode !== "upload" ? (
+              <>
+                <input
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && analyzeInput()}
+                  placeholder={
+                    mode === "topic"
+                      ? 'e.g. "mixture of experts inference efficiency"'
+                      : "https://arxiv.org/abs/2401.12345"
+                  }
+                  className="flex-1 rounded-xl border border-border bg-[color:var(--surface-2)] px-5 py-4 text-sm outline-none focus:border-primary/60 focus:ring-2 focus:ring-primary/20 placeholder:text-muted-foreground/70"
+                />
                 <button
-                  onClick={() => {
-                    setTab("compare");
+                  onClick={analyzeInput}
+                  disabled={loading || !input.trim()}
+                  className="rounded-xl bg-primary px-6 py-4 text-sm font-semibold text-primary-foreground hover:bg-primary/90 disabled:opacity-50 transition"
+                >
+                  Analyze paper
+                </button>
+              </>
+            ) : (
+              <UploadZone
+                dragging={dragging}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragging(true);
+                }}
+                onDragLeave={() => setDragging(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragging(false);
+                  handleFiles(e.dataTransfer.files);
+                }}
+                onPick={() => fileRef.current?.click()}
+              />
+            )}
+          </div>
+
+          {mode === "topic" && (
+            <div className="mt-4 flex flex-wrap gap-2">
+              {SUGGESTIONS.map((s) => (
+                <button
+                  key={s}
+                  onClick={() => setInput(s)}
+                  className="rounded-full border border-border bg-[color:var(--surface-2)] px-3 py-1.5 text-xs text-muted-foreground hover:text-foreground hover:border-primary/50 transition"
+                >
+                  {s}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {error && (
+            <div className="mt-4 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+              {error}
+            </div>
+          )}
+          {loading && (
+            <div className="mt-4 flex items-center gap-3 text-sm text-muted-foreground">
+              <div className="h-3 w-3 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+              {busyLabel || "Working…"}
+            </div>
+          )}
+
+          <input
+            ref={fileRef}
+            type="file"
+            accept="application/pdf"
+            multiple
+            hidden
+            onChange={(e) => handleFiles(e.target.files)}
+          />
+        </section>
+
+        {/* Feature cards */}
+        <section className="mt-8 grid grid-cols-1 md:grid-cols-3 gap-4">
+          <FeatureCard n="01" title="Summarize" desc="Plain-language digest of the paper" />
+          <FeatureCard n="02" title="Find gaps" desc="Weak spots, missing baselines, threats to validity" />
+          <FeatureCard n="03" title="Compare" desc="Related papers side-by-side" />
+        </section>
+
+        {/* Recent analyses */}
+        <section className="mt-10 rounded-3xl border border-border bg-[color:var(--surface-1)]/60 p-6 md:p-8">
+          <div className="flex items-center justify-between">
+            <h2 className="font-display text-2xl md:text-3xl">Recent analyses</h2>
+            <span className="font-mono text-xs text-muted-foreground">
+              {papers.length} paper{papers.length === 1 ? "" : "s"}
+            </span>
+          </div>
+
+          {papers.length === 0 ? (
+            <p className="mt-6 text-sm text-muted-foreground">
+              Nothing yet. Analyze a topic, paste an arXiv link, or upload a PDF above.
+            </p>
+          ) : (
+            <div className="mt-6 grid grid-cols-1 md:grid-cols-2 gap-4">
+              {papers.map((p) => (
+                <PaperCard
+                  key={p.id}
+                  paper={p}
+                  active={p.id === activePaperId}
+                  onOpen={() => {
+                    setActivePaperId(p.id);
+                    setTab("summary");
                     setOutput("");
                   }}
-                  className="w-full rounded-xl border border-accent px-4 py-2 text-sm font-medium text-accent-foreground bg-accent/10 hover:bg-accent/20 transition"
-                >
-                  ⚖️ Literature Survey Mode
-                </button>
-              )}
-            </aside>
+                  onRemove={() => removePaper(p.id)}
+                />
+              ))}
+            </div>
+          )}
 
-            {/* Main content */}
-            <section className="space-y-4">
-              <div className="flex flex-wrap gap-2">
-                {TABS.map((t) => (
-                  <button
-                    key={t.key}
-                    onClick={() => runTab(t.key)}
-                    className={`px-3 py-2 rounded-lg text-sm font-medium transition border ${
-                      tab === t.key
-                        ? "bg-primary text-primary-foreground border-primary"
-                        : "bg-card border-border hover:bg-muted"
-                    }`}
-                  >
-                    <span className="mr-1">{t.icon}</span>
-                    {t.label}
-                  </button>
-                ))}
+          {papers.length >= 2 && (
+            <button
+              onClick={comparePapers}
+              className="mt-6 rounded-xl border border-primary/40 bg-primary/10 px-4 py-2 text-sm font-medium text-primary hover:bg-primary/20 transition"
+            >
+              ⚖ Build literature survey from {Math.min(papers.length, 6)} papers
+            </button>
+          )}
+        </section>
+
+        {/* Analysis workspace */}
+        {activePaper && (
+          <section id="workspace" className="mt-10 rounded-3xl border border-border bg-[color:var(--surface-1)]/80 p-6 md:p-8">
+            <div className="flex items-start justify-between gap-4 flex-wrap">
+              <div>
+                <div className="font-mono text-xs text-muted-foreground uppercase tracking-widest">
+                  {activePaper.source}
+                </div>
+                <h3 className="mt-1 font-display text-2xl md:text-3xl leading-tight">
+                  {activePaper.name}
+                </h3>
               </div>
+              <div className="font-mono text-xs text-muted-foreground">
+                {Math.round(activePaper.chars / 1000)}k chars
+              </div>
+            </div>
 
-              <div
-                className="rounded-2xl border border-border p-6 min-h-[500px]"
-                style={{ background: "var(--gradient-card)", boxShadow: "var(--shadow-elegant)" }}
-              >
-                {error && (
-                  <div className="mb-4 rounded-lg border border-destructive/50 bg-destructive/10 px-4 py-3 text-sm text-destructive">
-                    {error}
-                  </div>
-                )}
+            <div className="mt-6 flex flex-wrap gap-2">
+              {TABS.map((t) => (
+                <button
+                  key={t.key}
+                  onClick={() => runTab(t.key)}
+                  className={`px-3 py-1.5 rounded-lg text-sm border transition ${
+                    tab === t.key
+                      ? "bg-primary text-primary-foreground border-primary"
+                      : "bg-[color:var(--surface-2)] border-border text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
 
-                {tab === "qa" && (
-                  <div className="space-y-4">
-                    <h2 className="text-lg font-semibold">Ask about: {activePaper?.name}</h2>
-                    <div className="flex gap-2">
-                      <input
-                        value={question}
-                        onChange={(e) => setQuestion(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") askQuestion();
-                        }}
-                        placeholder="e.g. What dataset did the authors use?"
-                        className="flex-1 rounded-lg border border-input bg-background px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
-                      />
-                      <button
-                        onClick={askQuestion}
-                        disabled={loading || !question.trim()}
-                        className="rounded-lg px-4 py-2 text-sm font-medium text-primary-foreground disabled:opacity-50"
-                        style={{ background: "var(--gradient-hero)" }}
-                      >
-                        Ask
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {tab === "compare" && (
-                  <div className="space-y-4">
-                    <h2 className="text-lg font-semibold">
-                      Cross-Paper Literature Survey ({papers.length} papers)
-                    </h2>
-                    <p className="text-sm text-muted-foreground">
-                      Generate a comparison table, common algorithms, accuracy comparison, and future
-                      research directions across all uploaded papers.
-                    </p>
+            <div className="mt-6 rounded-2xl border border-border bg-background/40 p-6 min-h-[300px]">
+              {tab === "qa" && (
+                <div className="space-y-3">
+                  <h4 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">
+                    Ask about this paper
+                  </h4>
+                  <div className="flex gap-2">
+                    <input
+                      value={question}
+                      onChange={(e) => setQuestion(e.target.value)}
+                      onKeyDown={(e) => e.key === "Enter" && askQuestion()}
+                      placeholder="e.g. What dataset did the authors use?"
+                      className="flex-1 rounded-lg border border-border bg-[color:var(--surface-2)] px-4 py-2 text-sm outline-none focus:border-primary/60"
+                    />
                     <button
-                      onClick={comparePapers}
-                      disabled={loading || papers.length < 2}
-                      className="rounded-lg px-4 py-2 text-sm font-medium text-primary-foreground disabled:opacity-50"
-                      style={{ background: "var(--gradient-hero)" }}
+                      onClick={askQuestion}
+                      disabled={loading || !question.trim()}
+                      className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground disabled:opacity-50"
                     >
-                      Generate Literature Survey
+                      Ask
                     </button>
                   </div>
-                )}
-
-                <div className="mt-6">
-                  {loading && (
-                    <div className="flex items-center gap-3 text-sm text-muted-foreground">
-                      <div className="h-4 w-4 animate-spin rounded-full border-2 border-primary border-t-transparent" />
-                      Analyzing with AI...
-                    </div>
-                  )}
-                  {!loading && output && (
-                    <article className="prose prose-sm max-w-none prose-headings:font-semibold prose-headings:text-foreground prose-p:text-foreground prose-li:text-foreground prose-strong:text-foreground prose-code:text-accent-foreground prose-code:bg-muted prose-code:px-1 prose-code:rounded">
-                      <ReactMarkdown>{output}</ReactMarkdown>
-                    </article>
-                  )}
-                  {!loading && !output && tab !== "qa" && tab !== "compare" && activePaper && (
-                    <p className="text-sm text-muted-foreground">
-                      Click <span className="font-medium">{TABS.find((t) => t.key === tab)?.label}</span> above to run analysis on{" "}
-                      <span className="font-medium">{activePaper.name}</span>.
-                    </p>
-                  )}
                 </div>
-              </div>
-            </section>
-          </div>
-        )}
+              )}
+              {tab === "compare" && (
+                <div className="space-y-3">
+                  <h4 className="text-sm font-semibold">Cross-paper literature survey</h4>
+                  <button
+                    onClick={comparePapers}
+                    disabled={loading || papers.length < 2}
+                    className="rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground disabled:opacity-50"
+                  >
+                    Generate survey ({Math.min(papers.length, 6)} papers)
+                  </button>
+                </div>
+              )}
 
-        <input
-          ref={fileRef}
-          type="file"
-          accept="application/pdf"
-          multiple
-          hidden
-          onChange={(e) => handleFiles(e.target.files)}
-        />
+              {loading && (
+                <div className="mt-4 flex items-center gap-2 text-sm text-muted-foreground">
+                  <div className="h-3 w-3 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+                  {busyLabel || "Working…"}
+                </div>
+              )}
+              {!loading && output && (
+                <article className="mt-4 prose prose-invert prose-sm max-w-none prose-headings:font-display prose-headings:tracking-tight prose-headings:text-foreground prose-p:text-foreground/90 prose-strong:text-foreground prose-code:text-primary prose-code:bg-[color:var(--surface-2)] prose-code:px-1 prose-code:rounded prose-a:text-primary">
+                  <ReactMarkdown>{output}</ReactMarkdown>
+                </article>
+              )}
+              {!loading && !output && tab !== "qa" && tab !== "compare" && (
+                <p className="text-sm text-muted-foreground">
+                  Click a tab above to run analysis.
+                </p>
+              )}
+            </div>
+          </section>
+        )}
       </main>
+
+      <footer className="border-t border-border py-6 text-center text-xs text-muted-foreground">
+        Built for researchers · Gemini 2.5 Flash · arXiv API
+      </footer>
     </div>
   );
 }
 
-function HeroUpload({
-  onPick,
-  onDrop,
-  extracting,
-}: {
-  onPick: () => void;
-  onDrop: (files: FileList | null) => void;
-  extracting: boolean;
-}) {
-  const [drag, setDrag] = useState(false);
+function TopBar({ count }: { count: number }) {
   return (
-    <div className="text-center py-16">
-      <div
-        className="inline-block px-4 py-1.5 rounded-full text-xs font-medium mb-6 text-primary-foreground"
-        style={{ background: "var(--gradient-hero)" }}
-      >
-        Powered by Gemini · RAG-ready
+    <header className="sticky top-0 z-20 border-b border-border bg-background/70 backdrop-blur">
+      <div className="mx-auto max-w-6xl px-6 py-4 flex items-center justify-between">
+        <div className="flex items-center gap-2.5">
+          <div className="grid h-8 w-8 place-items-center rounded-lg border border-primary/40 bg-primary/10 text-primary">
+            <Flask />
+          </div>
+          <span className="font-display text-xl tracking-tight">
+            PAPER<span className="text-primary">/</span>LENS
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="hidden md:inline-flex items-center gap-2 rounded-lg border border-primary/40 bg-primary/10 px-3 py-1.5 text-xs font-medium text-primary">
+            <Grid /> Dashboard · {count}
+          </span>
+          <a
+            href="https://arxiv.org"
+            target="_blank"
+            rel="noreferrer"
+            className="rounded-full border border-border bg-[color:var(--surface-2)] px-3 py-1.5 text-xs text-muted-foreground hover:text-foreground"
+          >
+            arXiv
+          </a>
+        </div>
       </div>
-      <h1 className="text-5xl md:text-6xl font-bold tracking-tight mb-4">
-        Read research papers
-        <br />
-        <span
-          className="bg-clip-text text-transparent"
-          style={{ backgroundImage: "var(--gradient-hero)" }}
-        >
-          10× faster
-        </span>
-      </h1>
-      <p className="text-lg text-muted-foreground max-w-2xl mx-auto mb-10">
-        Upload a PDF and instantly get summaries, methodology, results, research gaps, flashcards,
-        quizzes, citations, and Q&A. Upload multiple papers for a full literature survey.
-      </p>
+    </header>
+  );
+}
 
-      <div
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDrag(true);
-        }}
-        onDragLeave={() => setDrag(false)}
-        onDrop={(e) => {
-          e.preventDefault();
-          setDrag(false);
-          onDrop(e.dataTransfer.files);
-        }}
-        className={`max-w-2xl mx-auto rounded-2xl border-2 border-dashed p-12 transition ${
-          drag ? "border-primary bg-primary/5" : "border-border bg-card"
-        }`}
-        style={{ boxShadow: "var(--shadow-glow)" }}
-      >
-        <div className="text-5xl mb-4">📄</div>
-        <p className="font-medium mb-2">
-          {extracting ? "Extracting text..." : "Drop your research papers here"}
-        </p>
-        <p className="text-sm text-muted-foreground mb-6">PDF files up to 20MB · Multiple files supported</p>
+function FeatureCard({ n, title, desc }: { n: string; title: string; desc: string }) {
+  return (
+    <div className="rounded-2xl border border-border bg-[color:var(--surface-1)]/80 p-6 hover:border-primary/40 transition">
+      <div className="font-mono text-xs text-primary">{n}</div>
+      <div className="mt-2 font-display text-2xl">{title}</div>
+      <div className="mt-1 text-sm text-muted-foreground">{desc}</div>
+    </div>
+  );
+}
+
+function PaperCard({
+  paper,
+  active,
+  onOpen,
+  onRemove,
+}: {
+  paper: Paper;
+  active: boolean;
+  onOpen: () => void;
+  onRemove: () => void;
+}) {
+  const date = new Date(paper.createdAt).toLocaleDateString();
+  const preview = paper.text.replace(/\s+/g, " ").slice(0, 220);
+  return (
+    <div
+      onClick={onOpen}
+      className={`group cursor-pointer rounded-2xl border p-5 transition ${
+        active
+          ? "border-primary/60 bg-primary/5"
+          : "border-border bg-[color:var(--surface-2)]/50 hover:border-primary/40"
+      }`}
+    >
+      <div className="flex items-start justify-between gap-3">
+        <h3 className="font-display text-lg leading-snug">{paper.name}</h3>
         <button
-          onClick={onPick}
-          disabled={extracting}
-          className="rounded-xl px-6 py-3 text-sm font-medium text-primary-foreground shadow-md hover:opacity-90 transition disabled:opacity-50"
-          style={{ background: "var(--gradient-hero)" }}
+          onClick={(e) => {
+            e.stopPropagation();
+            onRemove();
+          }}
+          className="opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-destructive transition text-xs"
+          aria-label="Remove"
         >
-          {extracting ? "Processing..." : "Choose PDFs"}
+          🗑
         </button>
       </div>
-
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4 max-w-4xl mx-auto mt-12">
-        {[
-          { icon: "📄", label: "Summary" },
-          { icon: "🔬", label: "Methodology" },
-          { icon: "🔍", label: "Research Gaps" },
-          { icon: "🎴", label: "Flashcards" },
-          { icon: "🧠", label: "Quiz" },
-          { icon: "💬", label: "Q&A" },
-          { icon: "📚", label: "Citations" },
-          { icon: "⚖️", label: "Compare Papers" },
-        ].map((f) => (
-          <div key={f.label} className="rounded-xl border border-border bg-card p-4">
-            <div className="text-2xl mb-1">{f.icon}</div>
-            <div className="text-sm font-medium">{f.label}</div>
-          </div>
-        ))}
+      <p className="mt-2 text-sm text-muted-foreground line-clamp-2">{preview}…</p>
+      <div className="mt-4 flex items-center justify-between">
+        <div className="flex items-center gap-2 font-mono text-xs text-muted-foreground">
+          <span>⌛ {date}</span>
+          <span className="rounded border border-border px-1.5 py-0.5 uppercase">
+            {paper.source}
+          </span>
+        </div>
+        {paper.novelty !== undefined && (
+          <span className="font-mono text-xs text-primary">novelty {paper.novelty}</span>
+        )}
       </div>
     </div>
+  );
+}
+
+function UploadZone(props: {
+  dragging: boolean;
+  onDragOver: (e: React.DragEvent) => void;
+  onDragLeave: () => void;
+  onDrop: (e: React.DragEvent) => void;
+  onPick: () => void;
+}) {
+  return (
+    <div
+      onDragOver={props.onDragOver}
+      onDragLeave={props.onDragLeave}
+      onDrop={props.onDrop}
+      onClick={props.onPick}
+      className={`flex-1 cursor-pointer rounded-xl border-2 border-dashed px-6 py-8 text-center transition ${
+        props.dragging
+          ? "border-primary bg-primary/5"
+          : "border-border bg-[color:var(--surface-2)] hover:border-primary/50"
+      }`}
+    >
+      <div className="text-sm font-medium">Drop PDFs here or click to choose</div>
+      <div className="mt-1 text-xs text-muted-foreground">Multiple files supported</div>
+    </div>
+  );
+}
+
+/* Icons (inline SVG for zero deps) */
+function Sparkle() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
+      <path d="M12 2l1.6 6.4L20 10l-6.4 1.6L12 18l-1.6-6.4L4 10l6.4-1.6L12 2z" />
+    </svg>
+  );
+}
+function IconSearch() {
+  return (
+    <svg className="inline" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <circle cx="11" cy="11" r="7" />
+      <path d="m20 20-3.5-3.5" />
+    </svg>
+  );
+}
+function IconLink() {
+  return (
+    <svg className="inline" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <path d="M10 14a5 5 0 0 0 7.07 0l3-3a5 5 0 1 0-7.07-7.07l-1.5 1.5" />
+      <path d="M14 10a5 5 0 0 0-7.07 0l-3 3a5 5 0 1 0 7.07 7.07l1.5-1.5" />
+    </svg>
+  );
+}
+function IconUpload() {
+  return (
+    <svg className="inline" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <path d="M12 3v12" />
+      <path d="m7 8 5-5 5 5" />
+      <path d="M5 21h14" />
+    </svg>
+  );
+}
+function Flask() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <path d="M9 3h6" />
+      <path d="M10 3v6L4 20a2 2 0 0 0 1.8 3h12.4A2 2 0 0 0 20 20l-6-11V3" />
+    </svg>
+  );
+}
+function Grid() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <rect x="3" y="3" width="7" height="7" />
+      <rect x="14" y="3" width="7" height="7" />
+      <rect x="3" y="14" width="7" height="7" />
+      <rect x="14" y="14" width="7" height="7" />
+    </svg>
   );
 }

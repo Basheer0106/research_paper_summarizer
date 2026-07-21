@@ -48,3 +48,47 @@ export const runAnalysis = createServerFn({ method: "POST" })
     const content = await callGemini(data.system, data.user, data.json);
     return { content };
   });
+
+// Fetch arXiv metadata + abstract from a URL / id
+const ArxivInput = z.object({ query: z.string().min(3) });
+
+function extractArxivId(input: string): string | null {
+  const s = input.trim();
+  const m1 = s.match(/arxiv\.org\/(?:abs|pdf)\/([0-9]{4}\.[0-9]{4,5})(v\d+)?/i);
+  if (m1) return m1[1];
+  const m2 = s.match(/^([0-9]{4}\.[0-9]{4,5})(v\d+)?$/);
+  if (m2) return m2[1];
+  return null;
+}
+
+export const fetchArxiv = createServerFn({ method: "POST" })
+  .inputValidator((d: unknown) => ArxivInput.parse(d))
+  .handler(async ({ data }) => {
+    const id = extractArxivId(data.query);
+    const apiUrl = id
+      ? `https://export.arxiv.org/api/query?id_list=${id}`
+      : `https://export.arxiv.org/api/query?search_query=${encodeURIComponent(
+          "all:" + data.query,
+        )}&start=0&max_results=1`;
+
+    const res = await fetch(apiUrl);
+    if (!res.ok) throw new Error(`arXiv request failed [${res.status}]`);
+    const xml = await res.text();
+
+    const entry = xml.split("<entry>")[1]?.split("</entry>")[0] ?? "";
+    if (!entry) throw new Error("No paper found on arXiv for that query.");
+
+    const pick = (tag: string) =>
+      entry.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`))?.[1]?.trim() ?? "";
+    const title = pick("title").replace(/\s+/g, " ");
+    const summary = pick("summary").replace(/\s+/g, " ");
+    const published = pick("published");
+    const authors = Array.from(entry.matchAll(/<name>([\s\S]*?)<\/name>/g))
+      .map((m) => m[1].trim())
+      .join(", ");
+    const linkMatch = entry.match(/<id>([\s\S]*?)<\/id>/);
+    const url = linkMatch?.[1]?.trim() ?? "";
+
+    const text = `TITLE: ${title}\nAUTHORS: ${authors}\nPUBLISHED: ${published}\nURL: ${url}\n\nABSTRACT:\n${summary}`;
+    return { title, authors, published, url, text };
+  });
