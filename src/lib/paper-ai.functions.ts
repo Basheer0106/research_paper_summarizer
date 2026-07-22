@@ -1,10 +1,10 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
-import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 
 const MODEL = "gemini-2.5-flash";
 
 const InputSchema = z.object({
+  apiKey: z.string().trim().min(10),
   system: z.string().min(1),
   user: z.string().min(1),
   json: z.boolean().optional(),
@@ -49,32 +49,13 @@ async function callGemini(apiKey: string, system: string, user: string, json = f
   return parts.map((p) => p.text ?? "").join("");
 }
 
-async function getUserKey(supabase: any, userId: string): Promise<string> {
-  const { data, error } = await supabase
-    .from("profiles")
-    .select("gemini_api_key")
-    .eq("id", userId)
-    .maybeSingle();
-  if (error) throw new Error(error.message);
-  const key = data?.gemini_api_key?.trim();
-  if (!key) {
-    throw new Error(
-      `${PAPER_AI_ERROR_CODES.MISSING_KEY}: Add your Gemini API key in your profile to run analyses.`,
-    );
-  }
-  return key;
-}
-
 export const runAnalysis = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
   .inputValidator((d: unknown) => InputSchema.parse(d))
-  .handler(async ({ data, context }) => {
-    const key = await getUserKey(context.supabase, context.userId);
-    const content = await callGemini(key, data.system, data.user, data.json);
+  .handler(async ({ data }) => {
+    const content = await callGemini(data.apiKey, data.system, data.user, data.json);
     return { content };
   });
 
-// Fetch arXiv metadata + abstract from a URL / id
 const ArxivInput = z.object({ query: z.string().min(3) });
 
 function extractArxivId(input: string): string | null {
