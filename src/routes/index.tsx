@@ -1,12 +1,21 @@
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { createFileRoute } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
 import ReactMarkdown from "react-markdown";
 import { runAnalysis, fetchArxiv } from "@/lib/paper-ai.functions";
 import { extractPdfText, clip } from "@/lib/pdf-extract";
-import { supabase } from "@/integrations/supabase/client";
 
-export const Route = createFileRoute("/_authenticated/")({
+export const Route = createFileRoute("/")({
+  head: () => ({
+    meta: [
+      { title: "PAPER/LENS — AI Research Paper Assistant" },
+      { name: "description", content: "Summarize, find gaps, and compare research papers with your own Gemini API key." },
+      { property: "og:title", content: "PAPER/LENS — Research Copilot" },
+      { property: "og:description", content: "Bring your Gemini key. Analyze any paper in seconds." },
+      { property: "og:type", content: "website" },
+      { name: "twitter:card", content: "summary_large_image" },
+    ],
+  }),
   component: Home,
 });
 
@@ -52,9 +61,14 @@ const SUGGESTIONS = [
 
 type Mode = "topic" | "link" | "upload";
 
+const KEY_STORAGE = "paperlens.geminiKey";
+
 function Home() {
   const analyze = useServerFn(runAnalysis);
   const arxiv = useServerFn(fetchArxiv);
+
+  const [apiKey, setApiKey] = useState<string>("");
+  const [showKey, setShowKey] = useState(false);
 
   const [papers, setPapers] = useState<Paper[]>([]);
   const [activePaperId, setActivePaperId] = useState<string | null>(null);
@@ -69,23 +83,42 @@ function Home() {
   const [dragging, setDragging] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  // Hydrate recent from localStorage
   useEffect(() => {
     try {
+      const k = localStorage.getItem(KEY_STORAGE);
+      if (k) setApiKey(k);
       const raw = localStorage.getItem("paperlens.recent");
       if (raw) setPapers(JSON.parse(raw));
     } catch {}
   }, []);
+
   useEffect(() => {
     try {
       localStorage.setItem("paperlens.recent", JSON.stringify(papers.slice(0, 20)));
     } catch {}
   }, [papers]);
 
+  const saveKey = (k: string) => {
+    setApiKey(k);
+    try {
+      if (k) localStorage.setItem(KEY_STORAGE, k);
+      else localStorage.removeItem(KEY_STORAGE);
+    } catch {}
+  };
+
   const activePaper = useMemo(
     () => papers.find((p) => p.id === activePaperId) ?? null,
     [papers, activePaperId],
   );
+
+  const requireKey = (): string | null => {
+    const k = apiKey.trim();
+    if (!k) {
+      setError("MISSING_KEY: Add your Gemini API key above to run analyses.");
+      return null;
+    }
+    return k;
+  };
 
   const addPaper = (p: Paper) => {
     setPapers((prev) => [p, ...prev.filter((x) => x.id !== p.id)]);
@@ -145,9 +178,12 @@ function Home() {
           novelty: 55 + Math.floor(Math.random() * 40),
         });
       } else if (mode === "topic") {
+        const k = requireKey();
+        if (!k) return;
         setBusyLabel("Researching topic with Gemini…");
         const res = await analyze({
           data: {
+            apiKey: k,
             system:
               "You are a senior research reviewer. Given a research topic, produce a compact literature briefing.",
             user: `Topic: ${v}\n\nWrite a briefing with:\n\n## Overview\n2-3 sentences.\n\n## Landmark Papers\n5 bullets with author + year + one-line contribution.\n\n## Open Problems\n5 bullets.\n\n## Suggested arXiv Search Queries\n4 concrete queries.`,
@@ -171,16 +207,18 @@ function Home() {
       setLoading(false);
       setBusyLabel("");
     }
-  }, [analyze, arxiv, input, mode]);
+  }, [analyze, arxiv, input, mode, apiKey]);
 
   const run = useCallback(
     async (system: string, user: string, label = "Analyzing with Gemini…") => {
+      const k = requireKey();
+      if (!k) return;
       setLoading(true);
       setBusyLabel(label);
       setError(null);
       setOutput("");
       try {
-        const res = await analyze({ data: { system, user } });
+        const res = await analyze({ data: { apiKey: k, system, user } });
         setOutput(res.content);
       } catch (e) {
         setError(e instanceof Error ? e.message : "Something went wrong");
@@ -189,7 +227,7 @@ function Home() {
         setBusyLabel("");
       }
     },
-    [analyze],
+    [analyze, apiKey],
   );
 
   const runTab = useCallback(
@@ -267,11 +305,57 @@ function Home() {
 
   return (
     <div className="min-h-screen text-foreground">
-      <TopBar count={papers.length} />
+      <TopBar count={papers.length} hasKey={Boolean(apiKey)} />
 
       <main className="mx-auto max-w-6xl px-6 pb-24">
+        {/* API Key panel */}
+        <section className="mt-8 rounded-2xl border border-border bg-[color:var(--surface-1)]/80 backdrop-blur p-5 md:p-6">
+          <div className="flex items-start justify-between gap-4 flex-wrap">
+            <div>
+              <div className="flex items-center gap-2">
+                <span className={`h-2 w-2 rounded-full ${apiKey ? "bg-primary" : "bg-destructive"}`} />
+                <h2 className="font-display text-lg">Your Gemini API key</h2>
+              </div>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Stored only in your browser (localStorage). Sent to Google via a server proxy for each request.
+              </p>
+            </div>
+            <a
+              href="https://aistudio.google.com/apikey"
+              target="_blank"
+              rel="noreferrer"
+              className="rounded-lg border border-primary/40 bg-primary/10 px-3 py-1.5 text-xs font-medium text-primary hover:bg-primary/20 transition"
+            >
+              ↗ Create a Gemini API key
+            </a>
+          </div>
+          <div className="mt-3 flex gap-2 flex-wrap">
+            <input
+              type={showKey ? "text" : "password"}
+              value={apiKey}
+              onChange={(e) => saveKey(e.target.value)}
+              placeholder="AIza..."
+              className="flex-1 min-w-[240px] rounded-lg border border-border bg-[color:var(--surface-2)] px-3 py-2 text-sm font-mono outline-none focus:border-primary/60"
+            />
+            <button
+              onClick={() => setShowKey((s) => !s)}
+              className="rounded-lg border border-border bg-[color:var(--surface-2)] px-3 py-2 text-xs text-muted-foreground hover:text-foreground"
+            >
+              {showKey ? "Hide" : "Show"}
+            </button>
+            {apiKey && (
+              <button
+                onClick={() => saveKey("")}
+                className="rounded-lg border border-border bg-[color:var(--surface-2)] px-3 py-2 text-xs text-muted-foreground hover:text-destructive"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        </section>
+
         {/* Hero card */}
-        <section className="mt-8 rounded-3xl border border-border bg-[color:var(--surface-1)]/80 backdrop-blur p-8 md:p-12">
+        <section className="mt-6 rounded-3xl border border-border bg-[color:var(--surface-1)]/80 backdrop-blur p-8 md:p-12">
           <span className="inline-flex items-center gap-2 rounded-full border border-primary/40 bg-primary/10 px-3 py-1 text-xs font-medium text-primary">
             <Sparkle /> Gemini 2.5 Flash · Research Copilot
           </span>
@@ -285,7 +369,6 @@ function Home() {
             action plans, and side-by-side comparison against related papers.
           </p>
 
-          {/* Mode tabs */}
           <div className="mt-8 inline-flex rounded-xl border border-border bg-[color:var(--surface-2)] p-1">
             {(["topic", "link", "upload"] as Mode[]).map((m) => (
               <button
@@ -307,7 +390,6 @@ function Home() {
             ))}
           </div>
 
-          {/* Input row */}
           <div className="mt-4 flex flex-col md:flex-row gap-3">
             {mode !== "upload" ? (
               <>
@@ -380,14 +462,12 @@ function Home() {
           />
         </section>
 
-        {/* Feature cards */}
         <section className="mt-8 grid grid-cols-1 md:grid-cols-3 gap-4">
           <FeatureCard n="01" title="Summarize" desc="Plain-language digest of the paper" />
           <FeatureCard n="02" title="Find gaps" desc="Weak spots, missing baselines, threats to validity" />
           <FeatureCard n="03" title="Compare" desc="Related papers side-by-side" />
         </section>
 
-        {/* Recent analyses */}
         <section className="mt-10 rounded-3xl border border-border bg-[color:var(--surface-1)]/60 p-6 md:p-8">
           <div className="flex items-center justify-between">
             <h2 className="font-display text-2xl md:text-3xl">Recent analyses</h2>
@@ -428,7 +508,6 @@ function Home() {
           )}
         </section>
 
-        {/* Analysis workspace */}
         {activePaper && (
           <section id="workspace" className="mt-10 rounded-3xl border border-border bg-[color:var(--surface-1)]/80 p-6 md:p-8">
             <div className="flex items-start justify-between gap-4 flex-wrap">
@@ -514,6 +593,7 @@ function Home() {
                   Click a tab above to run analysis.
                 </p>
               )}
+              {error && <ErrorBanner message={error} />}
             </div>
           </section>
         )}
@@ -526,7 +606,7 @@ function Home() {
   );
 }
 
-function TopBar({ count }: { count: number }) {
+function TopBar({ count, hasKey }: { count: number; hasKey: boolean }) {
   return (
     <header className="sticky top-0 z-20 border-b border-border bg-background/70 backdrop-blur">
       <div className="mx-auto max-w-6xl px-6 py-4 flex items-center justify-between">
@@ -539,24 +619,18 @@ function TopBar({ count }: { count: number }) {
           </span>
         </div>
         <div className="flex items-center gap-2">
-          <span className="hidden md:inline-flex items-center gap-2 rounded-lg border border-primary/40 bg-primary/10 px-3 py-1.5 text-xs font-medium text-primary">
-            <Grid /> Dashboard · {count}
+          <span
+            className={`hidden md:inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium ${
+              hasKey
+                ? "border-primary/40 bg-primary/10 text-primary"
+                : "border-destructive/40 bg-destructive/10 text-destructive"
+            }`}
+          >
+            {hasKey ? "● Key active" : "● No key"}
           </span>
-          <Link
-            to="/profile"
-            className="rounded-full border border-border bg-[color:var(--surface-2)] px-3 py-1.5 text-xs text-muted-foreground hover:text-foreground"
-          >
-            Profile
-          </Link>
-          <button
-            onClick={async () => {
-              await supabase.auth.signOut();
-              window.location.href = "/auth";
-            }}
-            className="rounded-full border border-border bg-[color:var(--surface-2)] px-3 py-1.5 text-xs text-muted-foreground hover:text-foreground"
-          >
-            Sign out
-          </button>
+          <span className="hidden md:inline-flex items-center gap-2 rounded-lg border border-border bg-[color:var(--surface-2)] px-3 py-1.5 text-xs text-muted-foreground">
+            <Grid /> {count}
+          </span>
         </div>
       </div>
     </header>
@@ -649,7 +723,6 @@ function UploadZone(props: {
   );
 }
 
-/* Icons (inline SVG for zero deps) */
 function Sparkle() {
   return (
     <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor">
@@ -702,33 +775,19 @@ function Grid() {
 }
 
 function ErrorBanner({ message }: { message: string }) {
-  const isKeyIssue = /MISSING_KEY|INVALID_KEY|RATE_LIMIT/.test(message);
-  const isRate = /RATE_LIMIT/.test(message);
   const isMissing = /MISSING_KEY/.test(message);
+  const isRate = /RATE_LIMIT/.test(message);
   const clean = message.replace(/^(MISSING_KEY|INVALID_KEY|RATE_LIMIT):\s*/, "");
   return (
     <div className="mt-4 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive">
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <div className="font-medium">
-            {isMissing
-              ? "No Gemini API key on file"
-              : isRate
-              ? "Gemini rate limit reached"
-              : "Something went wrong"}
-          </div>
-          <div className="mt-1 opacity-90">{clean}</div>
-        </div>
-        {isKeyIssue && (
-          <Link
-            to="/profile"
-            search={{ focus: "key" } as never}
-            className="shrink-0 rounded-lg border border-destructive/60 bg-destructive/20 px-3 py-1.5 text-xs font-medium text-destructive hover:bg-destructive/30 transition"
-          >
-            {isMissing ? "Add key" : "Manage key"}
-          </Link>
-        )}
+      <div className="font-medium">
+        {isMissing
+          ? "No Gemini API key"
+          : isRate
+          ? "Gemini rate limit reached"
+          : "Something went wrong"}
       </div>
+      <div className="mt-1 opacity-90">{clean}</div>
     </div>
   );
 }
